@@ -28,6 +28,7 @@
 #include <ImsMediaTimer.h>
 #include <ImsMediaAudioUtil.h>
 #include <ImsMediaAudioPlayer.h>
+#include <ImsMediaPcmGain.h>
 #include <utils/Errors.h>
 
 #define AAUDIO_STATE_TIMEOUT_NANO (100 * 1000000L)
@@ -35,6 +36,8 @@
 #define CODEC_TIMEOUT_NANO        (100000)
 
 using namespace android;
+
+std::atomic<bool> ImsMediaAudioPlayer::sIsSpeakerOn(false);
 
 ImsMediaAudioPlayer::ImsMediaAudioPlayer()
 {
@@ -47,6 +50,7 @@ ImsMediaAudioPlayer::ImsMediaAudioPlayer()
     mEvsChAwOffset = 0;
     mEvsBandwidth = kEvsBandwidthNone;
     memset(mBuffer, 0, sizeof(mBuffer));
+    mSpeakerGain = 1.0f;
     mEvsBitRate = 0;
     mEvsCodecHeaderMode = kRtpPayloadHeaderModeEvsHeaderFull;
     mIsFirstFrame = false;
@@ -56,6 +60,20 @@ ImsMediaAudioPlayer::ImsMediaAudioPlayer()
 }
 
 ImsMediaAudioPlayer::~ImsMediaAudioPlayer() {}
+
+void ImsMediaAudioPlayer::SetSpeakerOn(bool isSpeakerOn)
+{
+    IMLOGI1("[SetSpeakerOn] %d", isSpeakerOn);
+    sIsSpeakerOn = isSpeakerOn;
+}
+
+void ImsMediaAudioPlayer::applySpeakerGain(int32_t numSamples)
+{
+    if (sIsSpeakerOn)
+    {
+        ImsMediaPcmGain::Apply(reinterpret_cast<int16_t*>(mBuffer), numSamples, mSpeakerGain);
+    }
+}
 
 void ImsMediaAudioPlayer::SetCodec(int32_t type)
 {
@@ -136,6 +154,8 @@ bool ImsMediaAudioPlayer::Start()
             return false;
     }
 
+    mSpeakerGain = ImsMediaPcmGain::LoadGain("persist.radio.imsmedia.speaker_gain_db");
+    IMLOGI1("[Start] speaker gain[%f]", mSpeakerGain);
     openAudioStream();
 
     if (mAudioStream == nullptr)
@@ -369,6 +389,7 @@ bool ImsMediaAudioPlayer::decodeAmr(uint8_t* buffer, uint32_t size)
             if (buf != nullptr && buffCapacity > 0)
             {
                 memcpy(mBuffer, buf, info.size);
+                applySpeakerGain(info.size / 2);
                 // call audio write
                 AAudioStream_write(mAudioStream, mBuffer, info.size / 2, 0);
             }

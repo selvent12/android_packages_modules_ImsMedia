@@ -22,6 +22,7 @@
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
 #include <ImsMediaMutex.h>
+#include <atomic>
 
 using android::sp;
 
@@ -38,6 +39,11 @@ class ImsMediaAudioPlayer
 public:
     ImsMediaAudioPlayer();
     virtual ~ImsMediaAudioPlayer();
+
+    /**
+     * @brief Tells whether the call audio is routed to the loudspeaker
+     */
+    static void SetSpeakerOn(bool isSpeakerOn);
 
     /**
      * @brief Sets the codec type
@@ -153,11 +159,13 @@ public:
 
 private:
     void openAudioStream();
+    void applySpeakerGain(int32_t numSamples);
     void restartAudioStream();
     static void audioErrorCallback(AAudioStream* stream, void* userData, aaudio_result_t error);
     bool decodeAmr(uint8_t* buffer, uint32_t size);
     bool decodeEvs(uint8_t* buffer, uint32_t size);
 
+    static std::atomic<bool> sIsSpeakerOn;
     AAudioStream* mAudioStream;
     AMediaCodec* mCodec;
     AMediaFormat* mFormat;
@@ -167,6 +175,7 @@ private:
     int32_t mEvsChAwOffset;
     kEvsBandwidth mEvsBandwidth;
     uint16_t mBuffer[PCM_BUFFER_SIZE];
+    float mSpeakerGain;
     ImsMediaMutex mMutex;
     int32_t mEvsBitRate;
     kRtpPayloadHeaderMode mEvsCodecHeaderMode;

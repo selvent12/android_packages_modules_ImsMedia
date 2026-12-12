@@ -111,6 +111,13 @@ public class JNIImsMediaService {
     public static native void setTestMode(int testMode);
 
     /**
+     * Tells whether the call audio is routed to the loudspeaker.
+     *
+     * @param isSpeakerOn true when the loudspeaker is the communication device.
+     */
+    public static native void setSpeakerOn(boolean isSpeakerOn);
+
+    /**
      * Gets intance of JNIImsMediaService for jni interface
      *
      * @return instance of JNIImsMediaService

@@ -25,6 +25,7 @@
 #include <VideoManager.h>
 #include <ImsMediaVideoUtil.h>
 #include <ImsMediaTrace.h>
+#include <ImsMediaAudioPlayer.h>
 #include <android/native_window_jni.h>
 #include <android/asset_manager_jni.h>
 
@@ -208,6 +209,11 @@ static void JNIImsMediaService_seTestMode(JNIEnv*, jobject, jint testMode)
     ALOGD("[SetTestMode] TestMode[%d]", testMode);
 }
 
+static void JNIImsMediaService_setSpeakerOn(JNIEnv*, jobject, jboolean isSpeakerOn)
+{
+    ImsMediaAudioPlayer::SetSpeakerOn(isSpeakerOn);
+}
+
 static JNINativeMethod gMethods[] = {
         {"getInterface", "(I)J", (void*)JNIImsMediaService_getInterface},
         {"sendMessage", "(JI[B)V", (void*)JNIImsMediaService_sendMessage},
@@ -219,6 +225,7 @@ static JNINativeMethod gMethods[] = {
         {"setAssetManager", "(Landroid/content/res/AssetManager;)V", (void*)SetAssetManager},
         {"setLogMode", "(II)V", (void*)JNIImsMediaService_setLogMode},
         {"setTestMode", "(I)V", (void*)JNIImsMediaService_seTestMode},
+        {"setSpeakerOn", "(Z)V", (void*)JNIImsMediaService_setSpeakerOn},
 };
 
 jint ImsMediaServiceJni_OnLoad(JavaVM* vm, JNIEnv* env)
