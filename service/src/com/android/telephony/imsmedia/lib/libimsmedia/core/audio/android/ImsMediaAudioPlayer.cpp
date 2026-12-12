@@ -197,7 +197,14 @@ bool ImsMediaAudioPlayer::Start()
     result = AAudioStream_waitForStateChange(
             mAudioStream, inputState, &nextState, AAUDIO_STATE_TIMEOUT_NANO);
 
-    if (result != AAUDIO_OK)
+    if (result == AAUDIO_ERROR_TIMEOUT)
+    {
+        // The output is only slow, e.g. because the ringtone is still being stopped. The stream
+        // gets to the started state with the first frames, giving up would mute the whole call.
+        IMLOGW0("[Start] stream is still starting");
+        nextState = AAudioStream_getState(mAudioStream);
+    }
+    else if (result != AAUDIO_OK)
     {
         IMLOGE1("[Start] Error start stream[%s]", AAudio_convertResultToText(result));
         if (mCodecType == kAudioCodecAmr || mCodecType == kAudioCodecAmrWb)
@@ -281,8 +288,15 @@ bool ImsMediaAudioPlayer::onDataFrame(uint8_t* buffer, uint32_t size, FrameType 
 {
     ImsMediaMutex::Autolock lock(mMutex);
 
-    if (size == 0 || buffer == nullptr || mAudioStream == nullptr ||
-            AAudioStream_getState(mAudioStream) != AAUDIO_STREAM_STATE_STARTED)
+    if (size == 0 || buffer == nullptr || mAudioStream == nullptr)
+    {
+        return false;
+    }
+
+    // a write also updates the state of a stream that is still starting
+    aaudio_stream_state_t state = AAudioStream_getState(mAudioStream);
+
+    if (state != AAUDIO_STREAM_STATE_STARTED && state != AAUDIO_STREAM_STATE_STARTING)
     {
         return false;
     }
