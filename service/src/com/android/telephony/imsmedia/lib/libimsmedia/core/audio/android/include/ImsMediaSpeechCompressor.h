@@ -26,9 +26,9 @@
  *
  * A plain gain drives the loud parts of the speech into the limiter long before the quiet parts are
  * loud enough. This applies the full gain to the quiet parts and less to the loud ones, like the
- * platform's LoudnessEnhancer effect (frameworks/av/media/libeffects/loudness). The low
- * frequencies, which the small speakers cannot play, are removed first to leave the headroom to the
- * speech, and the range that is most important for the loudness and clarity of speech is raised.
+ * platform's LoudnessEnhancer effect (frameworks/av/media/libeffects/loudness). It is slow and mild
+ * on purpose: a fast and strong compression sounds like a badly compressed recording. The lowest
+ * frequencies, which the small speakers cannot play, are removed first.
  */
 class ImsMediaSpeechCompressor
 {
@@ -41,19 +41,12 @@ public:
         mRelease = expf(-1.0f / (kReleaseSec * rate));
         mReductionDb = 0.0f;
 
-        // Second order filters, see the Audio EQ Cookbook
+        // Second order filter, see the Audio EQ Cookbook
         const float highPassW = 2.0f * static_cast<float>(M_PI) * kHighPassHz / rate;
         const float highPassAlpha = sinf(highPassW) / (2.0f * static_cast<float>(M_SQRT1_2));
         const float highPassB = (1.0f + cosf(highPassW)) / 2.0f;
         mHighPass.Initialize(highPassB, -2.0f * highPassB, highPassB, 1.0f + highPassAlpha,
                 -2.0f * cosf(highPassW), 1.0f - highPassAlpha);
-
-        const float presenceW = 2.0f * static_cast<float>(M_PI) * kPresenceHz / rate;
-        const float presenceAlpha = sinf(presenceW) / (2.0f * kPresenceQ);
-        const float presenceA = powf(10.0f, kPresenceDb / 40.0f);
-        mPresence.Initialize(1.0f + presenceAlpha * presenceA, -2.0f * cosf(presenceW),
-                1.0f - presenceAlpha * presenceA, 1.0f + presenceAlpha / presenceA,
-                -2.0f * cosf(presenceW), 1.0f - presenceAlpha / presenceA);
 
         mInputPeak = 0.0f;
         mSpeechEnergy = 0.0;
@@ -133,20 +126,17 @@ private:
     };
 
     static constexpr float kFullScale = 32767.0f;
-    static constexpr float kHighPassHz = 350.0f;
-    static constexpr float kPresenceHz = 2200.0f;
-    static constexpr float kPresenceQ = 0.7f;
-    static constexpr float kPresenceDb = 6.0f;
-    static constexpr float kAttackSec = 0.0005f;
-    static constexpr float kReleaseSec = 0.020f;
-    static constexpr float kThresholdDb = -4.0f;  // dBFS, after the gain
-    static constexpr float kRatio = 20.0f;
+    static constexpr float kHighPassHz = 100.0f;
+    static constexpr float kAttackSec = 0.003f;
+    static constexpr float kReleaseSec = 0.100f;
+    static constexpr float kThresholdDb = -6.0f;  // dBFS, after the gain
+    static constexpr float kRatio = 4.0f;
     static constexpr float kKnee = 0.8f * kFullScale;
     static constexpr float kSpeechRms = 100.0f;  // about -50 dBFS
 
     int16_t processSample(float in)
     {
-        const float amplified = mPresence.Process(mHighPass.Process(in)) * mGain;
+        const float amplified = mHighPass.Process(in) * mGain;
         const float levelDb = 20.0f * log10f(std::max(fabsf(amplified), 1.0f) / kFullScale);
         const float targetDb = std::max(levelDb - kThresholdDb, 0.0f) * (1.0f - 1.0f / kRatio);
         const float alpha = targetDb > mReductionDb ? mAttack : mRelease;
@@ -169,7 +159,6 @@ private:
     float mRelease = 0.0f;
     float mReductionDb = 0.0f;
     Biquad mHighPass;
-    Biquad mPresence;
 
     float mInputPeak = 0.0f;
     double mSpeechEnergy = 0.0;
