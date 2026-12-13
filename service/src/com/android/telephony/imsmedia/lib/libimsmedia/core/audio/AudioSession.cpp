@@ -35,19 +35,8 @@ AudioSession::~AudioSession()
 
     mMediaQualityAnalyzer->stop();
 
-    while (mListGraphRtpTx.size() > 0)
-    {
-        AudioStreamGraphRtpTx* graph = mListGraphRtpTx.front();
-
-        if (graph->getState() == kStreamStateRunning)
-        {
-            graph->stop();
-        }
-
-        mListGraphRtpTx.pop_front();
-        delete graph;
-    }
-
+    // Stop the playback before the microphone. Closing the microphone can move the speaker to the
+    // media path, where the rest of the voice would be played much louder.
     while (mListGraphRtpRx.size() > 0)
     {
         AudioStreamGraphRtpRx* graph = mListGraphRtpRx.front();
@@ -58,6 +47,19 @@ AudioSession::~AudioSession()
         }
 
         mListGraphRtpRx.pop_front();
+        delete graph;
+    }
+
+    while (mListGraphRtpTx.size() > 0)
+    {
+        AudioStreamGraphRtpTx* graph = mListGraphRtpTx.front();
+
+        if (graph->getState() == kStreamStateRunning)
+        {
+            graph->stop();
+        }
+
+        mListGraphRtpTx.pop_front();
         delete graph;
     }
 
