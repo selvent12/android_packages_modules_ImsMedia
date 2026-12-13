@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <algorithm>
 #include <thread>
 
 #include <ImsMediaDefine.h>
@@ -28,12 +29,14 @@
 #include <ImsMediaTimer.h>
 #include <ImsMediaAudioUtil.h>
 #include <ImsMediaAudioPlayer.h>
-#include <ImsMediaPcmGain.h>
+#include <cutils/properties.h>
+#include <stdlib.h>
 #include <utils/Errors.h>
 
 #define AAUDIO_STATE_TIMEOUT_NANO (100 * 1000000L)
 #define DEFAULT_SAMPLING_RATE     (8000)
 #define CODEC_TIMEOUT_NANO        (100000)
+#define MAX_SPEAKER_GAIN_DB       (24.0f)
 
 using namespace android;
 
@@ -50,7 +53,7 @@ ImsMediaAudioPlayer::ImsMediaAudioPlayer()
     mEvsChAwOffset = 0;
     mEvsBandwidth = kEvsBandwidthNone;
     memset(mBuffer, 0, sizeof(mBuffer));
-    mSpeakerGain = 1.0f;
+    mSpeakerGainDb = 0.0f;
     mEvsBitRate = 0;
     mEvsCodecHeaderMode = kRtpPayloadHeaderModeEvsHeaderFull;
     mIsFirstFrame = false;
@@ -69,9 +72,9 @@ void ImsMediaAudioPlayer::SetSpeakerOn(bool isSpeakerOn)
 
 void ImsMediaAudioPlayer::applySpeakerGain(int32_t numSamples)
 {
-    if (sIsSpeakerOn)
+    if (sIsSpeakerOn && mSpeakerGainDb > 0.0f)
     {
-        ImsMediaPcmGain::Apply(reinterpret_cast<int16_t*>(mBuffer), numSamples, mSpeakerGain);
+        mSpeakerCompressor.Process(reinterpret_cast<int16_t*>(mBuffer), numSamples);
     }
 }
 
@@ -154,8 +157,14 @@ bool ImsMediaAudioPlayer::Start()
             return false;
     }
 
-    mSpeakerGain = ImsMediaPcmGain::LoadGain("persist.radio.imsmedia.speaker_gain_db");
-    IMLOGI1("[Start] speaker gain[%f]", mSpeakerGain);
+    // Some audio HALs apply the call tuning only on the modem voice path. The IMS calls use the
+    // VoIP route without it and are quiet on the loudspeaker.
+    char gain[PROPERTY_VALUE_MAX] = {'\0'};
+    property_get("persist.radio.imsmedia.speaker_gain_db", gain, "0");
+    const float gainDb = strtof(gain, nullptr);
+    mSpeakerGainDb = gainDb > 0.0f ? std::min(gainDb, MAX_SPEAKER_GAIN_DB) : 0.0f;
+    mSpeakerCompressor.Initialize(mSpeakerGainDb, mSamplingRate);
+    IMLOGI1("[Start] speaker gain[%f]", mSpeakerGainDb);
     openAudioStream();
 
     if (mAudioStream == nullptr)
@@ -261,6 +270,12 @@ void ImsMediaAudioPlayer::Stop()
 {
     IMLOGD0("[Stop] enter");
     ImsMediaMutex::Autolock lock(mMutex);
+    if (mSpeakerGainDb > 0.0f)
+    {
+        IMLOGI4("[Stop] loudspeaker: gain[%.1f], speech level[%.1f], peak[%.1f], limited[%.2f%%]",
+                mSpeakerGainDb, mSpeakerCompressor.GetInputLevelDb(),
+                mSpeakerCompressor.GetInputPeakDb(), mSpeakerCompressor.GetLimitedPercent());
+    }
     if ((mCodecType == kAudioCodecAmr || mCodecType == kAudioCodecAmrWb) && (mCodec != nullptr))
     {
         AMediaCodec_stop(mCodec);

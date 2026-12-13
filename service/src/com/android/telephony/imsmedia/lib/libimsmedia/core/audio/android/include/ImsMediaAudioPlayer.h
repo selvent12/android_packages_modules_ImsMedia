@@ -22,6 +22,7 @@
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
 #include <ImsMediaMutex.h>
+#include <ImsMediaSpeechCompressor.h>
 #include <atomic>
 
 using android::sp;
@@ -175,7 +176,8 @@ private:
     int32_t mEvsChAwOffset;
     kEvsBandwidth mEvsBandwidth;
     uint16_t mBuffer[PCM_BUFFER_SIZE];
-    float mSpeakerGain;
+    float mSpeakerGainDb;
+    ImsMediaSpeechCompressor mSpeakerCompressor;
     ImsMediaMutex mMutex;
     int32_t mEvsBitRate;
     kRtpPayloadHeaderMode mEvsCodecHeaderMode;
