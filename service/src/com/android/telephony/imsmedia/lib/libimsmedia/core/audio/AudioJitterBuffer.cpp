@@ -41,6 +41,9 @@
 #define MAX_STORED_BUFFER_SIZE (50 * 60 * 60)  // 1 hour in frame interval unit
 #define MAX_QUEUE_SIZE         (150)           // 3 sec
 #define DROP_WINDOW            (5000)          // 5 ec
+#define PLAYOUT_DELAY_WINDOW   (10)            // number of voice frames
+#define MAX_RESTORED_DELAY     (80)            // ms unit
+#define MAX_LATE_RECOVERY      (60)            // ms unit
 
 AudioJitterBuffer::AudioJitterBuffer()
 {
@@ -74,6 +77,7 @@ void AudioJitterBuffer::Reset()
     mPrevGetTime = 0;
     mListVoiceFrames.clear();
     mListDropVoiceFrames.clear();
+    mListPlayoutDelay.clear();
     mAdditionalDelay = 0;
 }
 
@@ -299,6 +303,15 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
         return false;
     }
 
+    // The timestamps of the sender can jump, e.g. when the call is answered. After that the frames
+    // are played sooner than the jitter buffer size asks for, restore the delay in the silence.
+    if (!mWaiting && mDtxPlayed && IsPlayoutDelayShort())
+    {
+        IMLOGI2("[Get] restore delay, curTS=%u, size=%u", mCurrPlayingTS, mCurrJitterBufferSize);
+        mListPlayoutDelay.clear();
+        return false;
+    }
+
     // decrease delay
     if (!mWaiting && mDataQueue.Get(&pEntry) && pEntry->eDataType == MEDIASUBTYPE_AUDIO_SID &&
             mUpdatedDelay < 0)
@@ -418,6 +431,20 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
     // delete late arrival
     while (mDataQueue.Get(&pEntry) && !USHORT_TS_ROUND_COMPARE(pEntry->nTimestamp, mCurrPlayingTS))
     {
+        // Play a late voice frame instead of dropping it when the delay is too short, this also
+        // makes the delay longer for the next frames
+        if (mFirstFrameReceived && pEntry->eDataType != MEDIASUBTYPE_AUDIO_SID &&
+                pEntry->nSeqNum != mLastPlayedSeqNum &&
+                USHORT_SEQ_ROUND_COMPARE(pEntry->nSeqNum, mLastPlayedSeqNum) &&
+                mCurrPlayingTS - pEntry->nTimestamp <= MAX_LATE_RECOVERY && IsPlayoutDelayShort())
+        {
+            IMLOGI3("[Get] play late frame, seq=%d, curTS=%u, TS=%u", pEntry->nSeqNum,
+                    mCurrPlayingTS, pEntry->nTimestamp);
+            mCurrPlayingTS = pEntry->nTimestamp;
+            mListPlayoutDelay.clear();
+            break;
+        }
+
         mDtxPlayed = (pEntry->eDataType == MEDIASUBTYPE_AUDIO_SID);
 
         // discard case that latest packet is about to cut by the jitter then update the
@@ -498,6 +525,16 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
                 "[Get] OK, dtx=%d, curTS=%u, seq=%u, TS=%u, size=%u, delay=%u, curSize=%u",
                 mDtxPlayed, mCurrPlayingTS, pEntry->nSeqNum, pEntry->nTimestamp,
                 pEntry->nBufferSize, currentTime - pEntry->arrivalTime, mCurrJitterBufferSize);
+
+        if (!mDtxPlayed)
+        {
+            mListPlayoutDelay.push_back(currentTime - pEntry->arrivalTime);
+
+            if (mListPlayoutDelay.size() > PLAYOUT_DELAY_WINDOW)
+            {
+                mListPlayoutDelay.pop_front();
+            }
+        }
 
         mCurrPlayingTS = pEntry->nTimestamp + FRAME_INTERVAL;
         mFirstFrameReceived = true;
@@ -662,6 +699,15 @@ void AudioJitterBuffer::CollectRxRtpStatus(int32_t seq, kRtpPacketStatus status)
                 new SessionCallbackParameter(seq, status, ImsMediaTimer::GetTimeInMilliSeconds());
         mCallback->SendEvent(kCollectRxRtpStatus, reinterpret_cast<uint64_t>(param));
     }
+}
+
+bool AudioJitterBuffer::IsPlayoutDelayShort()
+{
+    // Even the frame that arrived first compared to its timestamp waited less than it should
+    const uint32_t expectedDelay = std::min<uint32_t>(
+            (mCurrJitterBufferSize - 1) * FRAME_INTERVAL, MAX_RESTORED_DELAY);
+    return mListPlayoutDelay.size() >= PLAYOUT_DELAY_WINDOW &&
+            *std::max_element(mListPlayoutDelay.begin(), mListPlayoutDelay.end()) < expectedDelay;
 }
 
 void AudioJitterBuffer::CollectJitterBufferStatus(int32_t currSize, int32_t maxSize)

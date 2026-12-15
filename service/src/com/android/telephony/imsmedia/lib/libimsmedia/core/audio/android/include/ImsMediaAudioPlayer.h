@@ -21,6 +21,7 @@
 #include <aaudio/AAudio.h>
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
+#include <ImsMediaLossConcealer.h>
 #include <ImsMediaMutex.h>
 #include <ImsMediaSpeechCompressor.h>
 #include <atomic>
@@ -160,6 +161,8 @@ public:
 
 private:
     void openAudioStream();
+    void writeAudio(int32_t numSamples, bool isSilence);
+    void writeMissingFrame();
     void applySpeakerGain(int32_t numSamples);
     void restartAudioStream();
     static void audioErrorCallback(AAudioStream* stream, void* userData, aaudio_result_t error);
@@ -178,6 +181,9 @@ private:
     uint16_t mBuffer[PCM_BUFFER_SIZE];
     float mSpeakerGainDb;
     ImsMediaSpeechCompressor mSpeakerCompressor;
+    ImsMediaLossConcealer mConcealer;
+    uint32_t mNumConcealed;
+    uint32_t mNumCutSamples;
     ImsMediaMutex mMutex;
     int32_t mEvsBitRate;
     kRtpPayloadHeaderMode mEvsCodecHeaderMode;

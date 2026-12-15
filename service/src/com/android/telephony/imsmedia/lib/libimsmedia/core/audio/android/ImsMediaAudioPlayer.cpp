@@ -36,6 +36,7 @@
 #define AAUDIO_STATE_TIMEOUT_NANO (100 * 1000000L)
 #define DEFAULT_SAMPLING_RATE     (8000)
 #define CODEC_TIMEOUT_NANO        (100000)
+#define FRAMES_PER_SECOND         (50)
 #define MAX_SPEAKER_GAIN_DB       (24.0f)
 
 using namespace android;
@@ -54,6 +55,8 @@ ImsMediaAudioPlayer::ImsMediaAudioPlayer()
     mEvsBandwidth = kEvsBandwidthNone;
     memset(mBuffer, 0, sizeof(mBuffer));
     mSpeakerGainDb = 0.0f;
+    mNumConcealed = 0;
+    mNumCutSamples = 0;
     mEvsBitRate = 0;
     mEvsCodecHeaderMode = kRtpPayloadHeaderModeEvsHeaderFull;
     mIsFirstFrame = false;
@@ -164,6 +167,9 @@ bool ImsMediaAudioPlayer::Start()
     const float gainDb = strtof(gain, nullptr);
     mSpeakerGainDb = gainDb > 0.0f ? std::min(gainDb, MAX_SPEAKER_GAIN_DB) : 0.0f;
     mSpeakerCompressor.Initialize(mSpeakerGainDb, mSamplingRate);
+    mConcealer.Initialize(mSamplingRate);
+    mNumConcealed = 0;
+    mNumCutSamples = 0;
     IMLOGI1("[Start] speaker gain[%f]", mSpeakerGainDb);
     openAudioStream();
 
@@ -291,6 +297,8 @@ void ImsMediaAudioPlayer::Stop()
 
     if (mAudioStream != nullptr)
     {
+        IMLOGI3("[Stop] concealed frames[%u], cut samples[%u], underruns[%d]", mNumConcealed,
+                mNumCutSamples, AAudioStream_getXRunCount(mAudioStream));
         aaudio_stream_state_t inputState = AAUDIO_STREAM_STATE_STOPPING;
         aaudio_stream_state_t nextState = AAUDIO_STREAM_STATE_UNINITIALIZED;
         aaudio_result_t result = AAudioStream_requestStop(mAudioStream);
@@ -323,7 +331,7 @@ bool ImsMediaAudioPlayer::onDataFrame(uint8_t* buffer, uint32_t size, FrameType 
 {
     ImsMediaMutex::Autolock lock(mMutex);
 
-    if (size == 0 || buffer == nullptr || mAudioStream == nullptr)
+    if (mAudioStream == nullptr)
     {
         return false;
     }
@@ -333,6 +341,15 @@ bool ImsMediaAudioPlayer::onDataFrame(uint8_t* buffer, uint32_t size, FrameType 
 
     if (state != AAUDIO_STREAM_STATE_STARTED && state != AAUDIO_STREAM_STATE_STARTING)
     {
+        return false;
+    }
+
+    if (size == 0 || buffer == nullptr)
+    {
+        if ((mCodecType == kAudioCodecAmr || mCodecType == kAudioCodecAmrWb) && mCodec != nullptr)
+        {
+            writeMissingFrame();
+        }
         return false;
     }
 
@@ -359,6 +376,44 @@ bool ImsMediaAudioPlayer::onDataFrame(uint8_t* buffer, uint32_t size, FrameType 
         AAudioStream_write(mAudioStream, mBuffer, MAX_PCM_SIZE, 0);
     }
     return false;
+}
+
+void ImsMediaAudioPlayer::writeAudio(int32_t numSamples, bool isSilence)
+{
+    if (isSilence)
+    {
+        // The stream needs a reserve for the next speech, but keep room for a whole frame
+        const int64_t level = AAudioStream_getFramesWritten(mAudioStream) -
+                AAudioStream_getFramesRead(mAudioStream);
+        const int32_t limit = std::min(AAudioStream_getFramesPerBurst(mAudioStream) + numSamples,
+                AAudioStream_getBufferSizeInFrames(mAudioStream) - numSamples);
+
+        if (level + numSamples > limit)
+        {
+            return;
+        }
+    }
+
+    applySpeakerGain(numSamples);
+    const aaudio_result_t written = AAudioStream_write(mAudioStream, mBuffer, numSamples, 0);
+
+    if (!isSilence && written >= 0 && written < numSamples)
+    {
+        mNumCutSamples += numSamples - written;
+    }
+}
+
+void ImsMediaAudioPlayer::writeMissingFrame()
+{
+    const int32_t numSamples = mSamplingRate / FRAMES_PER_SECOND;
+    const bool isVoice = mConcealer.Conceal(reinterpret_cast<int16_t*>(mBuffer), numSamples);
+
+    if (isVoice)
+    {
+        mNumConcealed++;
+    }
+
+    writeAudio(numSamples, !isVoice);
 }
 
 bool ImsMediaAudioPlayer::decodeAmr(uint8_t* buffer, uint32_t size)
@@ -391,6 +446,24 @@ bool ImsMediaAudioPlayer::decodeAmr(uint8_t* buffer, uint32_t size)
     AMediaCodecBufferInfo info;
     index = AMediaCodec_dequeueOutputBuffer(mCodec, &info, CODEC_TIMEOUT_NANO);
 
+    // Get the frame after a change too, otherwise all the audio is played one frame later
+    while (index == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED ||
+            index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED)
+    {
+        if (index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED)
+        {
+            if (mFormat != nullptr)
+            {
+                AMediaFormat_delete(mFormat);
+            }
+
+            mFormat = AMediaCodec_getOutputFormat(mCodec);
+            IMLOGD1("[decodeAmr] format changed, format[%s]", AMediaFormat_toString(mFormat));
+        }
+
+        index = AMediaCodec_dequeueOutputBuffer(mCodec, &info, CODEC_TIMEOUT_NANO);
+    }
+
     if (index >= 0)
     {
         IMLOGD_PACKET5(IM_PACKET_LOG_AUDIO,
@@ -404,27 +477,17 @@ bool ImsMediaAudioPlayer::decodeAmr(uint8_t* buffer, uint32_t size)
             if (buf != nullptr && buffCapacity > 0)
             {
                 memcpy(mBuffer, buf, info.size);
-                applySpeakerGain(info.size / 2);
-                // call audio write
-                AAudioStream_write(mAudioStream, mBuffer, info.size / 2, 0);
+                const int32_t numSamples = info.size / 2;
+                int16_t* samples = reinterpret_cast<int16_t*>(mBuffer);
+                mConcealer.OnFrame(samples, numSamples);
+                // call audio write, the SID frames are decoded as silence
+                writeAudio(numSamples,
+                        std::all_of(samples, samples + numSamples,
+                                [](int16_t sample) { return sample == 0; }));
             }
         }
 
         AMediaCodec_releaseOutputBuffer(mCodec, index, false);
-    }
-    else if (index == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED)
-    {
-        IMLOGD0("[decodeAmr] output buffer changed");
-    }
-    else if (index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED)
-    {
-        if (mFormat != nullptr)
-        {
-            AMediaFormat_delete(mFormat);
-        }
-
-        mFormat = AMediaCodec_getOutputFormat(mCodec);
-        IMLOGD1("[decodeAmr] format changed, format[%s]", AMediaFormat_toString(mFormat));
     }
     else if (index == AMEDIACODEC_INFO_TRY_AGAIN_LATER)
     {
