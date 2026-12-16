@@ -461,7 +461,7 @@ TEST_F(AudioJitterBufferTest, TestAddGetInBurstIncoming)
         }
     }
 
-    int kdiscarded = 24;
+    int kdiscarded = 5;
 
     EXPECT_EQ(mCallback.getNumLost(), 0);
     EXPECT_EQ(mCallback.getNumDuplicated(), 0);

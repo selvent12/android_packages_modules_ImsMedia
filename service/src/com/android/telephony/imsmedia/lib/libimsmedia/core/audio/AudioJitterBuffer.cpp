@@ -44,6 +44,9 @@
 #define PLAYOUT_DELAY_WINDOW   (10)            // number of voice frames
 #define MAX_RESTORED_DELAY     (80)            // ms unit
 #define MAX_LATE_RECOVERY      (60)            // ms unit
+#define MAX_LATE_IN_ROW        (5)             // number of voice frames
+#define LONG_DELAY_WINDOW      (50)            // number of voice frames
+#define LONG_DELAY_MARGIN      (60)            // ms unit
 
 AudioJitterBuffer::AudioJitterBuffer()
 {
@@ -78,6 +81,9 @@ void AudioJitterBuffer::Reset()
     mListVoiceFrames.clear();
     mListDropVoiceFrames.clear();
     mListPlayoutDelay.clear();
+    mNumLateInRow = 0;
+    mMinPlayoutDelay = UINT32_MAX;
+    mNumPlayedFrames = 0;
     mAdditionalDelay = 0;
 }
 
@@ -445,6 +451,19 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
             break;
         }
 
+        // The newest frame is late several times in a row: all the frames take longer now, e.g.
+        // after a stall at the sender. Follow them instead of dropping everything.
+        if (mFirstFrameReceived && pEntry->eDataType != MEDIASUBTYPE_AUDIO_SID &&
+                mDataQueue.GetCount() == 1 && ++mNumLateInRow > MAX_LATE_IN_ROW)
+        {
+            IMLOGI3("[Get] follow late frames, seq=%d, curTS=%u, TS=%u", pEntry->nSeqNum,
+                    mCurrPlayingTS, pEntry->nTimestamp);
+            mCurrPlayingTS = pEntry->nTimestamp - (mMinJitterBufferSize - 1) * FRAME_INTERVAL;
+            mListPlayoutDelay.clear();
+            mNumLateInRow = 0;
+            break;
+        }
+
         mDtxPlayed = (pEntry->eDataType == MEDIASUBTYPE_AUDIO_SID);
 
         // discard case that latest packet is about to cut by the jitter then update the
@@ -484,6 +503,21 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
         }
 
         mJitterAnalyzer.SetLateArrivals(currentTime);
+        mDataQueue.Delete();
+    }
+
+    // The delay only grows when the output stalls and there is no silence to shorten. Skip single
+    // frames until it is normal again.
+    if (IsPlayoutDelayLong() && mDataQueue.GetCount() > 1 && mDataQueue.Get(&pEntry) &&
+            pEntry->nTimestamp == mCurrPlayingTS && pEntry->eDataType != MEDIASUBTYPE_AUDIO_SID)
+    {
+        IMLOGD_PACKET2(IM_PACKET_LOG_JITTER, "[Get] shorten delay, seq=%d, delay=%u",
+                pEntry->nSeqNum, currentTime - pEntry->arrivalTime);
+        CountLostFrames(pEntry->nSeqNum, mLastPlayedSeqNum);
+        mLastPlayedSeqNum = pEntry->nSeqNum;
+        mLastPlayedTimestamp = pEntry->nTimestamp;
+        CollectRxRtpStatus(pEntry->nSeqNum, kRtpStatusDiscarded);
+        mCurrPlayingTS += FRAME_INTERVAL;
         mDataQueue.Delete();
     }
 
@@ -528,7 +562,10 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
 
         if (!mDtxPlayed)
         {
+            mNumLateInRow = 0;
             mListPlayoutDelay.push_back(currentTime - pEntry->arrivalTime);
+            mMinPlayoutDelay = std::min(mMinPlayoutDelay, currentTime - pEntry->arrivalTime);
+            mNumPlayedFrames++;
 
             if (mListPlayoutDelay.size() > PLAYOUT_DELAY_WINDOW)
             {
@@ -708,6 +745,21 @@ bool AudioJitterBuffer::IsPlayoutDelayShort()
             (mCurrJitterBufferSize - 1) * FRAME_INTERVAL, MAX_RESTORED_DELAY);
     return mListPlayoutDelay.size() >= PLAYOUT_DELAY_WINDOW &&
             *std::max_element(mListPlayoutDelay.begin(), mListPlayoutDelay.end()) < expectedDelay;
+}
+
+bool AudioJitterBuffer::IsPlayoutDelayLong()
+{
+    if (mNumPlayedFrames < LONG_DELAY_WINDOW)
+    {
+        return false;
+    }
+
+    // Even the frame that arrived last compared to its timestamp waited longer than it should
+    const bool isLong = mMinPlayoutDelay >
+            mCurrJitterBufferSize * FRAME_INTERVAL + mAdditionalDelay + LONG_DELAY_MARGIN;
+    mNumPlayedFrames = 0;
+    mMinPlayoutDelay = UINT32_MAX;
+    return isLong;
 }
 
 void AudioJitterBuffer::CollectJitterBufferStatus(int32_t currSize, int32_t maxSize)

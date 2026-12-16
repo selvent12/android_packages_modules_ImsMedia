@@ -87,6 +87,7 @@ private:
     uint32_t GetDropVoiceRateInDuration(uint32_t duration, uint32_t currentTime);
     void CollectRxRtpStatus(int32_t seq, kRtpPacketStatus status);
     bool IsPlayoutDelayShort();
+    bool IsPlayoutDelayLong();
     void CollectJitterBufferStatus(int32_t currSize, int32_t maxSize);
     bool GetPartialRedundancyFrame(const uint32_t currentSeq, uint32_t currentTimestamp,
             const uint32_t offset, DataEntry** entry);
@@ -106,6 +107,9 @@ private:
     std::list<uint32_t> mListVoiceFrames;
     std::list<uint32_t> mListDropVoiceFrames;
     std::list<uint32_t> mListPlayoutDelay;
+    uint32_t mNumLateInRow;
+    uint32_t mMinPlayoutDelay;
+    uint32_t mNumPlayedFrames;
     DataEntry* mPreservedDtx;
     int32_t mEvsRedundantFrameOffset;
     uint32_t mPrevGetTime;
