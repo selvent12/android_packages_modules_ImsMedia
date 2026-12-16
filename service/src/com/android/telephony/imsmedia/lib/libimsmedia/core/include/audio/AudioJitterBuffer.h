@@ -86,6 +86,7 @@ private:
     void CountLostFrames(int32_t currentSeq, int32_t lastSeq);
     uint32_t GetDropVoiceRateInDuration(uint32_t duration, uint32_t currentTime);
     void CollectRxRtpStatus(int32_t seq, kRtpPacketStatus status);
+    void AdjustPlayingTimestamp();
     bool IsPlayoutDelayShort();
     bool IsPlayoutDelayLong();
     void CollectJitterBufferStatus(int32_t currSize, int32_t maxSize);
@@ -108,6 +109,9 @@ private:
     std::list<uint32_t> mListDropVoiceFrames;
     std::list<uint32_t> mListPlayoutDelay;
     uint32_t mNumLateInRow;
+    uint32_t mLastArrivalTime;
+    uint32_t mNumFramesInPacket;
+    uint32_t mMaxFramesInPacket;
     uint32_t mMinPlayoutDelay;
     uint32_t mNumPlayedFrames;
     DataEntry* mPreservedDtx;

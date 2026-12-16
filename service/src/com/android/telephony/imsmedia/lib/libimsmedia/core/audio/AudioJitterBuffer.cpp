@@ -82,6 +82,9 @@ void AudioJitterBuffer::Reset()
     mListDropVoiceFrames.clear();
     mListPlayoutDelay.clear();
     mNumLateInRow = 0;
+    mLastArrivalTime = 0;
+    mNumFramesInPacket = 0;
+    mMaxFramesInPacket = 1;
     mMinPlayoutDelay = UINT32_MAX;
     mNumPlayedFrames = 0;
     mAdditionalDelay = 0;
@@ -217,6 +220,12 @@ void AudioJitterBuffer::Add(ImsMediaSubType subtype, uint8_t* pbBuffer, uint32_t
             "arrival=%d",
             nSeqNum, bMark, nTimestamp, nBufferSize, jitter, mDataQueue.GetCount() + 1,
             mCurrPlayingTS - nTimestamp, arrivalTime);
+
+    // Frames of one packet have the same arrival time
+    mNumFramesInPacket = arrivalTime == mLastArrivalTime ? mNumFramesInPacket + 1 : 1;
+    mMaxFramesInPacket = std::max(
+            mMaxFramesInPacket, std::min<uint32_t>(mNumFramesInPacket, mMaxJitterBufferSize));
+    mLastArrivalTime = arrivalTime;
 
     if (mDataQueue.GetCount() == 0)
     {  // jitter buffer is empty
@@ -391,7 +400,7 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
         else
         {
             // resync when the audio frame stacked over the current jitter buffer size
-            Resync(mCurrJitterBufferSize + 1);
+            Resync(mCurrJitterBufferSize + mMaxFramesInPacket);
             mWaiting = false;
         }
     }
@@ -417,26 +426,30 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
     if (currentTime - mTimeStarted < 3000)
     {
         // resync when the audio frame stacked over the max jitter buffer size
-        Resync(mMaxJitterBufferSize);
+        Resync(mMaxJitterBufferSize + mMaxFramesInPacket - 1);
     }
     else
     {
         Resync(MAX_QUEUE_SIZE);
     }
 
-    // adjust the playing timestamp
-    if (mDataQueue.Get(&pEntry) && pEntry->nTimestamp != mCurrPlayingTS &&
-            ((mCurrPlayingTS - ALLOWABLE_ERROR) <= pEntry->nTimestamp) &&
-            (pEntry->nTimestamp <= (mCurrPlayingTS + ALLOWABLE_ERROR)))
-    {
-        IMLOGD3("[Get] sync playing curTS=%u, TS=%u, seq=%d", mCurrPlayingTS, pEntry->nTimestamp,
-                pEntry->nSeqNum);
-        mCurrPlayingTS = pEntry->nTimestamp;
-    }
+    AdjustPlayingTimestamp();
+
+    uint32_t packetTimestamp = 0;
+    uint32_t packetArrivalTime = 0;
+    bool hasPacket = false;
 
     // delete late arrival
     while (mDataQueue.Get(&pEntry) && !USHORT_TS_ROUND_COMPARE(pEntry->nTimestamp, mCurrPlayingTS))
     {
+        // The first frame of the packet
+        if (!hasPacket || pEntry->arrivalTime != packetArrivalTime)
+        {
+            packetTimestamp = pEntry->nTimestamp;
+            packetArrivalTime = pEntry->arrivalTime;
+            hasPacket = true;
+        }
+
         // Play a late voice frame instead of dropping it when the delay is too short, this also
         // makes the delay longer for the next frames
         if (mFirstFrameReceived && pEntry->eDataType != MEDIASUBTYPE_AUDIO_SID &&
@@ -458,7 +471,7 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
         {
             IMLOGI3("[Get] follow late frames, seq=%d, curTS=%u, TS=%u", pEntry->nSeqNum,
                     mCurrPlayingTS, pEntry->nTimestamp);
-            mCurrPlayingTS = pEntry->nTimestamp - (mMinJitterBufferSize - 1) * FRAME_INTERVAL;
+            mCurrPlayingTS = packetTimestamp - (mMinJitterBufferSize - 1) * FRAME_INTERVAL;
             mListPlayoutDelay.clear();
             mNumLateInRow = 0;
             break;
@@ -505,6 +518,9 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
         mJitterAnalyzer.SetLateArrivals(currentTime);
         mDataQueue.Delete();
     }
+
+    // The next frame can be just beside the playing timestamp after a late one was deleted
+    AdjustPlayingTimestamp();
 
     // The delay only grows when the output stalls and there is no silence to shorten. Skip single
     // frames until it is normal again.
@@ -563,8 +579,11 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
         if (!mDtxPlayed)
         {
             mNumLateInRow = 0;
-            mListPlayoutDelay.push_back(currentTime - pEntry->arrivalTime);
-            mMinPlayoutDelay = std::min(mMinPlayoutDelay, currentTime - pEntry->arrivalTime);
+            // a frame can arrive after the current time was taken
+            const uint32_t delay =
+                    std::max<int32_t>(static_cast<int32_t>(currentTime - pEntry->arrivalTime), 0);
+            mListPlayoutDelay.push_back(delay);
+            mMinPlayoutDelay = std::min(mMinPlayoutDelay, delay);
             mNumPlayedFrames++;
 
             if (mListPlayoutDelay.size() > PLAYOUT_DELAY_WINDOW)
@@ -735,6 +754,20 @@ void AudioJitterBuffer::CollectRxRtpStatus(int32_t seq, kRtpPacketStatus status)
         SessionCallbackParameter* param =
                 new SessionCallbackParameter(seq, status, ImsMediaTimer::GetTimeInMilliSeconds());
         mCallback->SendEvent(kCollectRxRtpStatus, reinterpret_cast<uint64_t>(param));
+    }
+}
+
+void AudioJitterBuffer::AdjustPlayingTimestamp()
+{
+    DataEntry* pEntry = nullptr;
+
+    if (mDataQueue.Get(&pEntry) && pEntry->nTimestamp != mCurrPlayingTS &&
+            ((mCurrPlayingTS - ALLOWABLE_ERROR) <= pEntry->nTimestamp) &&
+            (pEntry->nTimestamp <= (mCurrPlayingTS + ALLOWABLE_ERROR)))
+    {
+        IMLOGD3("[Get] sync playing curTS=%u, TS=%u, seq=%d", mCurrPlayingTS, pEntry->nTimestamp,
+                pEntry->nSeqNum);
+        mCurrPlayingTS = pEntry->nTimestamp;
     }
 }
 

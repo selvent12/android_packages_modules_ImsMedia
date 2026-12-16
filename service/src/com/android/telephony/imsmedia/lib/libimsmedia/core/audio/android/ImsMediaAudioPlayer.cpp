@@ -383,12 +383,14 @@ void ImsMediaAudioPlayer::writeAudio(int32_t numSamples, bool isSilence)
     if (isSilence)
     {
         // The stream needs a reserve for the next speech, but keep room for a whole frame
-        const int64_t level = AAudioStream_getFramesWritten(mAudioStream) -
-                AAudioStream_getFramesRead(mAudioStream);
-        const int32_t limit = std::min(AAudioStream_getFramesPerBurst(mAudioStream) + numSamples,
-                AAudioStream_getBufferSizeInFrames(mAudioStream) - numSamples);
+        const int64_t framesRead = AAudioStream_getFramesRead(mAudioStream);
+        const int64_t level = AAudioStream_getFramesWritten(mAudioStream) - framesRead;
+        const int32_t limit = std::max(numSamples,
+                std::min(AAudioStream_getFramesPerBurst(mAudioStream) + numSamples,
+                        AAudioStream_getBufferSizeInFrames(mAudioStream) - numSamples));
 
-        if (level + numSamples > limit)
+        // The output starts only when the buffer was full once
+        if (framesRead > 0 && level + numSamples > limit)
         {
             return;
         }
