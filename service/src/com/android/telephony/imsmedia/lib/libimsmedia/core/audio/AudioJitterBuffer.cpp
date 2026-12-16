@@ -45,6 +45,9 @@
 #define MAX_RESTORED_DELAY     (80)            // ms unit
 #define MAX_LATE_RECOVERY      (60)            // ms unit
 #define MAX_LATE_IN_ROW        (5)             // number of voice frames
+#define STEADY_LATE_SLOT             500  // ms
+#define STEADY_LATE_SLOTS            5
+#define MAX_STEADY_LATENESS          200  // ms
 #define LONG_DELAY_WINDOW      (50)            // number of voice frames
 #define LONG_DELAY_MARGIN      (60)            // ms unit
 
@@ -82,6 +85,7 @@ void AudioJitterBuffer::Reset()
     mListDropVoiceFrames.clear();
     mListPlayoutDelay.clear();
     mNumLateInRow = 0;
+    mListLateness.clear();
     mLastArrivalTime = 0;
     mNumFramesInPacket = 0;
     mMaxFramesInPacket = 1;
@@ -360,6 +364,27 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
         mListDropVoiceFrames.clear();
     }
 
+    // Some frames are late all the time, e.g. when the packets travel in groups. The drop rate stays
+    // below the threshold above, make the delay long enough for the latest frame.
+    if (!mWaiting && mCurrJitterBufferSize < mMaxJitterBufferSize)
+    {
+        const uint32_t lateness = GetSteadyLateness(currentTime);
+
+        if (lateness > 0)
+        {
+            const uint32_t numFrames =
+                    std::min((lateness + FRAME_INTERVAL - 1) / FRAME_INTERVAL,
+                            static_cast<uint32_t>(mMaxJitterBufferSize - mCurrJitterBufferSize));
+            IMLOGI3("[Get] steady late frames, lateness=%u, size=%u, add=%u", lateness,
+                    mCurrJitterBufferSize, numFrames);
+            mCurrPlayingTS -= numFrames * FRAME_INTERVAL;
+            mCurrJitterBufferSize += numFrames;
+            mListLateness.clear();
+            mListDropVoiceFrames.clear();
+            mListPlayoutDelay.clear();
+        }
+    }
+
     if (mDataQueue.GetCount() == 0)
     {
         IMLOGD_PACKET1(IM_PACKET_LOG_JITTER, "[Get] fail - empty, curTS=%u", mCurrPlayingTS);
@@ -507,6 +532,7 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
         {
             CollectRxRtpStatus(pEntry->nSeqNum, kRtpStatusLate);
             mListDropVoiceFrames.push_back(currentTime);
+            mListLateness.push_back({currentTime, mCurrPlayingTS - pEntry->nTimestamp});
 
             // keep the list 3 times of the drop window
             if (mListDropVoiceFrames.size() > DROP_WINDOW * 3 / FRAME_INTERVAL)
@@ -769,6 +795,27 @@ void AudioJitterBuffer::AdjustPlayingTimestamp()
                 pEntry->nSeqNum);
         mCurrPlayingTS = pEntry->nTimestamp;
     }
+}
+
+uint32_t AudioJitterBuffer::GetSteadyLateness(uint32_t currentTime)
+{
+    while (!mListLateness.empty() &&
+            currentTime - mListLateness.front().first >= STEADY_LATE_SLOTS * STEADY_LATE_SLOT)
+    {
+        mListLateness.pop_front();
+    }
+
+    // A single stall makes many frames late at once, look for late frames in every slot
+    uint32_t slots = 0;
+    uint32_t lateness = 0;
+
+    for (const auto& [time, late] : mListLateness)
+    {
+        slots |= 1 << ((currentTime - time) / STEADY_LATE_SLOT);
+        lateness = std::max(lateness, late);
+    }
+
+    return slots == (1 << STEADY_LATE_SLOTS) - 1 && lateness <= MAX_STEADY_LATENESS ? lateness : 0;
 }
 
 bool AudioJitterBuffer::IsPlayoutDelayShort()
