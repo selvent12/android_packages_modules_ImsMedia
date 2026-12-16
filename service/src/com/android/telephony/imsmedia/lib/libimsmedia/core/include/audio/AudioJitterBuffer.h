@@ -88,6 +88,7 @@ private:
     void CollectRxRtpStatus(int32_t seq, kRtpPacketStatus status);
     void AdjustPlayingTimestamp();
     uint32_t GetSteadyLateness(uint32_t currentTime);
+    bool IsAddedDelayUnused();
     bool IsPlayoutDelayShort();
     bool IsPlayoutDelayLong();
     void CollectJitterBufferStatus(int32_t currSize, int32_t maxSize);
@@ -112,7 +113,10 @@ private:
     uint32_t mNumLateInRow;
     /** The time and the lateness in ms of the voice frames dropped as late */
     std::list<std::pair<uint32_t, uint32_t>> mListLateness;
+    uint32_t mMinDelayInLongWindow;
+    uint32_t mNumFramesInLongWindow;
     uint32_t mLastArrivalTime;
+    uint32_t mLastArrivalSeqNum;
     uint32_t mNumFramesInPacket;
     uint32_t mMaxFramesInPacket;
     uint32_t mMinPlayoutDelay;
