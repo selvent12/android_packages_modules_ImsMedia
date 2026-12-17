@@ -291,10 +291,12 @@ void AudioJitterBuffer::Add(ImsMediaSubType subtype, uint8_t* pbBuffer, uint32_t
     // update jitter buffer size
     if (!mWaiting && mUpdatedDelay == 0)
     {
+        // The analyser does not know about the additional delay
+        const uint32_t jitterBufferSize = mCurrJitterBufferSize - GetNumAdditionalFrames();
         uint32_t nextJitterBufferSize =
-                mJitterAnalyzer.GetNextJitterBufferSize(mCurrJitterBufferSize, arrivalTime);
+                mJitterAnalyzer.GetNextJitterBufferSize(jitterBufferSize, arrivalTime);
         mCheckUpdateJitterPacketCnt = 0;
-        mUpdatedDelay = nextJitterBufferSize - mCurrJitterBufferSize;
+        mUpdatedDelay = nextJitterBufferSize - jitterBufferSize;
     }
 }
 
@@ -321,6 +323,13 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
             mCurrPlayingTS = pEntry->nTimestamp;  // play directly
             mWaiting = false;
         }
+    }
+
+    // The size can change in other ways while an update is pending
+    if ((mUpdatedDelay > 0 && mCurrJitterBufferSize >= GetMaxSize()) ||
+            (mUpdatedDelay < 0 && mCurrJitterBufferSize <= GetMinSize()))
+    {
+        mUpdatedDelay = 0;
     }
 
     // increase delay
@@ -358,7 +367,7 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
     if ((dropRate > RESET_THRESHOLD_IN_DTX_ENABLED && mDtxReceived) ||
             (dropRate > RESET_THRESHOLD_IN_DTX_DISABLED && !mDtxReceived))
     {
-        if (mCurrJitterBufferSize == mMaxJitterBufferSize)
+        if (mCurrJitterBufferSize >= GetMaxSize())
         {
             IMLOGD1("[Get] resync, drop rate=%u", dropRate);
             mWaiting = true;
@@ -369,6 +378,7 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
             IMLOGD1("[Get] increase delay by drop rate=%u", dropRate);
             mCurrPlayingTS -= FRAME_INTERVAL;
             mCurrJitterBufferSize++;
+            mUpdatedDelay = 0;
         }
 
         mListLateness.clear();
@@ -377,19 +387,21 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
 
     // Some frames are late all the time, e.g. when the packets travel in groups. The drop rate stays
     // below the threshold above, make the delay long enough for the latest frame.
-    if (!mWaiting && mCurrJitterBufferSize < mMaxJitterBufferSize)
-    {
-        const uint32_t lateness = GetSteadyLateness(currentTime);
+    const uint32_t lateness = GetSteadyLateness(currentTime);
 
+    if (!mWaiting && mCurrJitterBufferSize < GetMaxSize())
+    {
         if (lateness > 0)
         {
             const uint32_t numFrames =
                     std::min((lateness + FRAME_INTERVAL - 1) / FRAME_INTERVAL,
-                            static_cast<uint32_t>(mMaxJitterBufferSize - mCurrJitterBufferSize));
+                            GetMaxSize() - mCurrJitterBufferSize);
             IMLOGI3("[Get] steady late frames, lateness=%u, size=%u, add=%u", lateness,
                     mCurrJitterBufferSize, numFrames);
             mCurrPlayingTS -= numFrames * FRAME_INTERVAL;
             mCurrJitterBufferSize += numFrames;
+            // the pending update was for the same jitter
+            mUpdatedDelay = 0;
             mMinDelayInLongWindow = UINT32_MAX;
             mNumFramesInLongWindow = 0;
             mListLateness.clear();
@@ -480,12 +492,20 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
     // delete late arrival
     while (mDataQueue.Get(&pEntry) && !USHORT_TS_ROUND_COMPARE(pEntry->nTimestamp, mCurrPlayingTS))
     {
+        bool isNewestPacketLate = false;
+
         // The first frame of the packet
         if (!hasPacket || pEntry->arrivalTime != packetArrivalTime)
         {
             packetTimestamp = pEntry->nTimestamp;
             packetArrivalTime = pEntry->arrivalTime;
             hasPacket = true;
+
+            // Decide it here, the other frames of the packet are still in the queue
+            DataEntry* pLast = nullptr;
+            isNewestPacketLate = mDataQueue.GetLast(&pLast) &&
+                    pLast->arrivalTime == packetArrivalTime &&
+                    !USHORT_TS_ROUND_COMPARE(pLast->nTimestamp, mCurrPlayingTS);
         }
 
         // Play a late voice frame instead of dropping it when the delay is too short, this also
@@ -503,10 +523,10 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
             break;
         }
 
-        // The newest frame is late several times in a row: all the frames take longer now, e.g.
+        // The newest packet is late several times in a row: all the frames take longer now, e.g.
         // after a stall at the sender. Follow them instead of dropping everything.
         if (mFirstFrameReceived && pEntry->eDataType != MEDIASUBTYPE_AUDIO_SID &&
-                mDataQueue.GetCount() == 1 && ++mNumLateInRow > MAX_LATE_IN_ROW)
+                isNewestPacketLate && ++mNumLateInRow > MAX_LATE_IN_ROW)
         {
             IMLOGI3("[Get] follow late frames, seq=%d, curTS=%u, TS=%u", pEntry->nSeqNum,
                     mCurrPlayingTS, pEntry->nTimestamp);
@@ -564,11 +584,14 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
     AdjustPlayingTimestamp();
 
     // The delay only grows when the output stalls and there is no silence to shorten. Skip single
-    // frames until it is normal again.
-    const bool isAddedDelayUnused = IsAddedDelayUnused();
+    // frames until it is normal again. The checks start a new measurement, do them only when a frame
+    // can be skipped.
+    const bool canSkip = mDataQueue.GetCount() > 1 && mDataQueue.Get(&pEntry) &&
+            pEntry->nTimestamp == mCurrPlayingTS && pEntry->eDataType != MEDIASUBTYPE_AUDIO_SID;
+    const bool isAddedDelayUnused = canSkip && IsAddedDelayUnused();
+    const bool isPlayoutDelayLong = canSkip && IsPlayoutDelayLong();
 
-    if ((IsPlayoutDelayLong() || isAddedDelayUnused) && mDataQueue.GetCount() > 1 && mDataQueue.Get(&pEntry) &&
-            pEntry->nTimestamp == mCurrPlayingTS && pEntry->eDataType != MEDIASUBTYPE_AUDIO_SID)
+    if (isAddedDelayUnused || isPlayoutDelayLong)
     {
         IMLOGD_PACKET2(IM_PACKET_LOG_JITTER, "[Get] shorten delay, seq=%d, delay=%u",
                 pEntry->nSeqNum, currentTime - pEntry->arrivalTime);
@@ -582,6 +605,7 @@ bool AudioJitterBuffer::Get(ImsMediaSubType* psubtype, uint8_t** ppData, uint32_
         if (isAddedDelayUnused)
         {
             mCurrJitterBufferSize--;
+            mUpdatedDelay = 0;
         }
     }
 
@@ -852,7 +876,7 @@ bool AudioJitterBuffer::IsAddedDelayUnused()
     }
 
     // With silence frames the size is made smaller in the silence
-    const bool isUnused = !mDtxReceived && mCurrJitterBufferSize > mMinJitterBufferSize &&
+    const bool isUnused = !mDtxReceived && mCurrJitterBufferSize > GetMinSize() &&
             mMinDelayInLongWindow > (mMinJitterBufferSize + 1) * FRAME_INTERVAL + mAdditionalDelay;
 
     if (isUnused)
@@ -868,6 +892,21 @@ bool AudioJitterBuffer::IsAddedDelayUnused()
     }
 
     return isUnused;
+}
+
+int32_t AudioJitterBuffer::GetNumAdditionalFrames()
+{
+    return static_cast<int32_t>(mAdditionalDelay) / FRAME_INTERVAL;
+}
+
+uint32_t AudioJitterBuffer::GetMinSize()
+{
+    return mMinJitterBufferSize + GetNumAdditionalFrames();
+}
+
+uint32_t AudioJitterBuffer::GetMaxSize()
+{
+    return mMaxJitterBufferSize + GetNumAdditionalFrames();
 }
 
 bool AudioJitterBuffer::IsPlayoutDelayShort()
@@ -1014,10 +1053,13 @@ void AudioJitterBuffer::SetAdditionalDelay(const int32_t delayMs)
 
     if (!mWaiting && mFirstFrameReceived)
     {
-        int32_t delayDiff = delayMs - mAdditionalDelay;
-        mAdditionalDelay = delayMs;
+        // The limits of the size depend on the number of the additional frames, keep it exact. The
+        // delay can not get shorter than the jitter buffer needs.
+        const int32_t numFrames = GetNumAdditionalFrames();
+        int32_t delayDiff = std::max(delayMs, 0) - mAdditionalDelay;
+        mAdditionalDelay = std::max(delayMs, 0);
 
-        int32_t newDelay = delayDiff / FRAME_INTERVAL;
+        int32_t newDelay = GetNumAdditionalFrames() - numFrames;
         mCurrPlayingTS -= newDelay * FRAME_INTERVAL;
         mCurrJitterBufferSize += newDelay;
         IMLOGD3("[SetAdditionalDelay] delay=%d, delayDiff=%d, curSize=%d", delayMs, delayDiff,

@@ -89,6 +89,9 @@ private:
     void AdjustPlayingTimestamp();
     uint32_t GetSteadyLateness(uint32_t currentTime);
     bool IsAddedDelayUnused();
+    int32_t GetNumAdditionalFrames();
+    uint32_t GetMinSize();
+    uint32_t GetMaxSize();
     bool IsPlayoutDelayShort();
     bool IsPlayoutDelayLong();
     void CollectJitterBufferStatus(int32_t currSize, int32_t maxSize);
